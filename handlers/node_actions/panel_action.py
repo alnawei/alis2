@@ -61,35 +61,20 @@ REALITY_FP = "chrome"
 REALITY_SPIDERX = "/"
 
 
+from services import panel_service as _panel_service
+
+
 def _get_xui_fixed_credentials() -> tuple[str, str, int, str]:
     """统一读取集中管理的 3x-ui 固定账密、端口与路径（严禁源码硬编码）"""
-    username = (config.XUI_DEFAULT_USERNAME or "admin").strip()
-    password = (config.XUI_DEFAULT_PASSWORD or "").strip()
-    if not password:
-        raise XUIError("未配置 3x-ui 固定密码，请先在 .env 中设置 XUI_DEFAULT_PASSWORD。")
-    port = int(config.XUI_DEFAULT_PORT)
-    base_path = config.XUI_DEFAULT_BASE_PATH or "/"
-    return username, password, port, base_path
+    return _panel_service.get_fixed_panel_credentials()
 
 
 def _build_xui_setting_command(username: str, password: str, port: int, base_path: str) -> str:
-    return (
-        f"/usr/local/x-ui/x-ui setting "
-        f"-username {shlex.quote(username)} "
-        f"-password {shlex.quote(password)} "
-        f"-port {int(port)} "
-        f"-webBasePath {shlex.quote(base_path)} && x-ui restart"
-    )
+    return _panel_service.build_setting_command(username, password, port, base_path)
 
 
 def _build_install_command() -> str:
-    username, password, port, base_path = _get_xui_fixed_credentials()
-    ver = shlex.quote(config.XUI_TARGET_VERSION)
-    setting_cmd = _build_xui_setting_command(username, password, port, base_path)
-    return (
-        f"printf '1\\nn\\n4\\n' | bash <(curl -Ls 'https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh') {ver} && "
-        f"{setting_cmd}"
-    )
+    return _panel_service.build_install_command()
 
 PANEL_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS xui_panels (
@@ -166,23 +151,42 @@ async def detect_xui_client(instance_id: str, ip_hint: Optional[str] = None) -> 
     if has_installed_record:
         # 优先使用老节点表内保存的凭据，确保已有节点 100% 兼容且不被篡改
         host, username, password, port, base_path = (
-            rec["ip"], rec["username"], rec["password"], rec["port"], rec["base_path"]
+            rec["ip"], rec["username"], rec["password"], int(rec["port"]),
+            _panel_service.normalize_base_path(rec["base_path"]),
         )
     else:
         target = resolve_ssh_target(instance_id, ip_hint)
         username, password, port, base_path = _get_xui_fixed_credentials()
         host = target.host
 
-    for scheme in ("http", "https"):
-        candidate = XUIClient(host, username, password, port, base_path)
-        candidate.scheme = scheme
-        try:
-            await candidate.login()
-            save_panel_record(instance_id, candidate.ip, candidate.username, candidate.password, candidate.port, candidate.base_path, scheme)
-            return candidate
-        except Exception:
-            candidate.close()
-            continue
+    async def _try_login(h: str, u: str, pw: str, pt: int, bp: str) -> Optional[XUIClient]:
+        for scheme in ("http", "https"):
+            candidate = XUIClient(h, u, pw, pt, bp)
+            candidate.scheme = scheme
+            try:
+                await candidate.login()
+                save_panel_record(instance_id, candidate.ip, candidate.username, candidate.password, candidate.port, bp, scheme)
+                return candidate
+            except Exception:
+                candidate.close()
+        return None
+
+    client = await _try_login(host, username, password, port, base_path)
+    if client:
+        return client
+
+    # 若节点已在 Web 面板升级至 v3.13.0 导致 webBasePath 被随机化，通过只读 SSH 自动同步最新端口与路径（绝不覆写老密码）
+    try:
+        target = resolve_ssh_target(instance_id, ip_hint or host)
+        live = await _panel_service.probe_remote_panel_settings(target)
+        live_port = int(live.get("port") or port)
+        live_path = _panel_service.normalize_base_path(str(live.get("base_path") or base_path))
+        if live_port != port or live_path != base_path:
+            client = await _try_login(target.host, username, password, live_port, live_path)
+            if client:
+                return client
+    except Exception:
+        pass
 
     # 仅对尚无已安装老记录的新节点尝试使用集中配置的固定凭据自愈，禁止擅自覆写已有老节点凭据
     if not has_installed_record:
@@ -196,19 +200,9 @@ async def detect_xui_client(instance_id: str, ip_hint: Optional[str] = None) -> 
             )
             if code == 0:
                 save_panel_record(instance_id, target.host, username, password, port, base_path, "http")
-                for scheme in ("http", "https"):
-                    candidate = XUIClient(target.host, username, password, port, base_path)
-                    candidate.scheme = scheme
-                    try:
-                        await candidate.login()
-                        save_panel_record(
-                            instance_id, candidate.ip, candidate.username, candidate.password,
-                            candidate.port, candidate.base_path, scheme
-                        )
-                        return candidate
-                    except Exception:
-                        candidate.close()
-                        continue
+                client = await _try_login(target.host, username, password, port, base_path)
+                if client:
+                    return client
         except Exception:
             pass
 
@@ -260,7 +254,7 @@ def panel_main_keyboard(
         ])
 
     rows.extend([
-        [("🛠️ 一键安装/修复 3x-ui (v3.5.0)", f"p:ins:{instance_id}")],
+        [(f"🛠️ 一键安装/升级 3x-ui ({config.XUI_TARGET_VERSION})", f"p:ins:{instance_id}")],
         [
             ("🛑 停止服务", f"p:stop:{instance_id}"),
             ("🚀 重启服务", f"p:rst:{instance_id}"),
@@ -276,11 +270,14 @@ def panel_main_keyboard(
 
 def make_panel_text(instance_id: str, ip: str, status: str, client: Optional[XUIClient], auth_error: bool = False) -> str:
     rec = get_panel_record(instance_id)
-    user = rec["username"] if rec else XUI_USERNAME
-    scheme = client.scheme if client else "http"
-    port = rec["port"] if rec else XUI_PORT
-    url = f"{scheme}://{ip}:{port}/"
-    password = rec["password"] if rec else XUI_PASSWORD
+    user = rec["username"] if rec else config.XUI_DEFAULT_USERNAME
+    scheme = client.scheme if client else (rec.get("scheme") if rec else "http") or "http"
+    port = rec["port"] if rec else config.XUI_DEFAULT_PORT
+    base_path = _panel_service.normalize_base_path(
+        client.base_path if client else (rec.get("base_path") if rec else config.XUI_DEFAULT_BASE_PATH)
+    )
+    url = f"{scheme}://{ip}:{port}{base_path}"
+    password = rec["password"] if rec else config.XUI_DEFAULT_PASSWORD
 
     auth_warning = ""
     if auth_error:
@@ -323,6 +320,8 @@ class PanelFSM(StatesGroup):
 async def install_xui(instance_id: str, ip_hint: Optional[str] = None) -> tuple[bool, str]:
     target = resolve_ssh_target(instance_id, ip_hint)
     username, password, port, base_path = _get_xui_fixed_credentials()
+    target_ver = config.XUI_TARGET_VERSION
+    xray_ver = (config.XUI_XRAY_VERSION or "").strip()
     code, out, err = await ssh_exec(target, _build_install_command(), timeout=600)
     output = config.sanitize_text((out + "\n" + err).strip())
     if code != 0: return False, output[-2000:]
@@ -331,12 +330,14 @@ async def install_xui(instance_id: str, ip_hint: Optional[str] = None) -> tuple[
     client = None
     try:
         client = await detect_xui_client(instance_id, target.host)
-        await client.request_json("POST", f"/panel/api/server/installXray/{XRAY_VERSION}")
+        # 仅在 .env 显式指定 XUI_XRAY_VERSION 时才切换 Xray 内核；默认保留 3x-ui 自带匹配内核，禁止强行降级
+        if xray_ver:
+            await client.request_json("POST", f"/panel/api/server/installXray/{xray_ver}")
         save_panel_record(instance_id, target.host, username, password, port, base_path, client.scheme)
-        return True, f"✅ 3x-ui {XUI_VERSION} 安装完成，已应用集中配置的固定面板账密！"
+        return True, f"✅ 3x-ui {target_ver} 安装/升级完成，已备份旧库并锁定固定账密与路径 `{base_path}`！"
     except Exception:
         save_panel_record(instance_id, target.host, username, password, port, base_path, "http")
-        return True, "✅ 3x-ui 安装已完成，服务已拉起！"
+        return True, f"✅ 3x-ui {target_ver} 安装/升级已完成，服务已拉起！"
     finally:
         if client is not None:
             client.close()
@@ -417,8 +418,16 @@ async def cb_back(call: CallbackQuery, state: FSMContext):
 async def cb_install(call: CallbackQuery, state: FSMContext):
     await state.clear()
     instance_id = call.data.split(":")[2]
-    await call.answer("正在安装 3x-ui v3.5.0...")
-    await answer_or_edit(call, f"📦 正在部署 3x-ui 面板 (`{instance_id}`)...\n\n固定版本：`{XUI_VERSION}`\n固定端口：`{XUI_PORT}`\n账密模式：`集中配置固定凭据`\n\n请稍候 20-30 秒。")
+    target_ver = config.XUI_TARGET_VERSION
+    target_port = config.XUI_DEFAULT_PORT
+    target_path = _panel_service.normalize_base_path(config.XUI_DEFAULT_BASE_PATH)
+    await call.answer(f"正在安装/升级 3x-ui {target_ver}...")
+    await answer_or_edit(
+        call,
+        f"📦 正在部署/升级 3x-ui 面板 (`{instance_id}`)...\n\n"
+        f"目标版本：`{target_ver}`\n固定端口：`{target_port}`\n固定路径：`{target_path}`\n"
+        f"安全保护：`自动备份 x-ui.db + 清理残留 mtg/xray 子进程`\n\n请稍候 20-40 秒。"
+    )
 
     try:
         ok, result = await install_xui(instance_id)
@@ -1009,7 +1018,10 @@ async def cb_outbound_process(message: Message, state: FSMContext):
 
                 settings["xrayTemplateConfig"] = json.dumps(xray_config, indent=2)
                 await client.request_json("POST", "/panel/api/setting/update", json=settings)
-                await client.request_json("POST", "/panel/api/setting/restart")
+                try:
+                    await client.request_json("POST", "/panel/api/setting/restart")
+                except XUIError:
+                    await client.request_json("POST", "/panel/api/server/restartXrayService")
 
             action = "清除落地直连" if uri == "0" else "设置落地代理"
             await wait_msg.edit_text(
@@ -1078,34 +1090,35 @@ async def cb_del_node_confirm(call: CallbackQuery, state: FSMContext):
 
 async def systemctl_xui(instance_id: str, action: str) -> tuple[bool, str]:
     target = resolve_ssh_target(instance_id)
-    code, out, err = await ssh_exec(target, f"systemctl {action} x-ui && systemctl is-active x-ui", timeout=60)
-    return code == 0, (out + "\n" + err).strip()
+    cmd = _panel_service.build_systemctl_command(action)
+    code, out, err = await ssh_exec(target, cmd, timeout=60)
+    return code == 0, config.sanitize_text((out + "\n" + err).strip())
 
 @router.callback_query(F.data.startswith("p:stop:"))
 async def cb_stop(call: CallbackQuery, state: FSMContext):
     instance_id = call.data.split(":")[2]
-    await call.answer("正在停止服务…")
+    await call.answer("正在停止服务并清理残留节点进程…")
     try:
         ok, result = await systemctl_xui(instance_id, "stop")
         if ok:
-            await answer_or_edit(call, "🛑 **3x-ui 服务已成功停止。**", inline_kb([[("🔄 刷新面板", f"p:back:{instance_id}")]]))
+            await answer_or_edit(call, "🛑 **3x-ui 服务及托管的 mtg / xray 进程已全部停止。**", inline_kb([[("🔄 刷新面板", f"p:back:{instance_id}")]]))
         else:
             await answer_or_edit(call, f"❌ 停止失败：`{result}`", inline_kb([[("🔙 返回面板", f"p:back:{instance_id}")]]))
     except Exception as exc:
-        await answer_or_edit(call, f"❌ 操作异常：`{exc}`", inline_kb([[("🔙 返回面板", f"p:back:{instance_id}")]]))
+        await answer_or_edit(call, f"❌ 操作异常：`{config.sanitize_text(str(exc))}`", inline_kb([[("🔙 返回面板", f"p:back:{instance_id}")]]))
 
 @router.callback_query(F.data.startswith("p:rst:"))
 async def cb_restart(call: CallbackQuery, state: FSMContext):
     instance_id = call.data.split(":")[2]
-    await call.answer("正在重启服务…")
+    await call.answer("正在清理残留进程并重启服务…")
     try:
         ok, result = await systemctl_xui(instance_id, "restart")
         if ok:
-            await answer_or_edit(call, "🚀 **3x-ui 服务已重启并恢复运行！**", inline_kb([[("🔄 刷新面板", f"p:back:{instance_id}")]]))
+            await answer_or_edit(call, "🚀 **3x-ui 服务已重启并恢复运行（已清理残留 mtg / xray 子进程）！**", inline_kb([[("🔄 刷新面板", f"p:back:{instance_id}")]]))
         else:
             await answer_or_edit(call, f"❌ 重启失败：`{result}`", inline_kb([[("🔙 返回面板", f"p:back:{instance_id}")]]))
     except Exception as exc:
-        await answer_or_edit(call, f"❌ 操作异常：`{exc}`", inline_kb([[("🔙 返回面板", f"p:back:{instance_id}")]]))
+        await answer_or_edit(call, f"❌ 操作异常：`{config.sanitize_text(str(exc))}`", inline_kb([[("🔙 返回面板", f"p:back:{instance_id}")]]))
 
 async def reset_credentials(instance_id: str) -> tuple[bool, str]:
     target = resolve_ssh_target(instance_id)
@@ -1157,6 +1170,7 @@ async def cb_uninstall_confirm(call: CallbackQuery, state: FSMContext):
             "systemctl disable x-ui 2>/dev/null || true; "
             "pkill -9 -f x-ui 2>/dev/null || true; "
             "pkill -9 -f xray-linux 2>/dev/null || true; "
+            "pkill -9 -f mtg-linux 2>/dev/null || true; "
             "rm -rf /usr/local/x-ui /etc/x-ui /usr/bin/x-ui /etc/systemd/system/x-ui.service /lib/systemd/system/x-ui.service 2>/dev/null || true; "
             "systemctl daemon-reload 2>/dev/null || true; "
             "echo UNINSTALL_DONE"
