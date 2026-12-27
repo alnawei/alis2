@@ -58,7 +58,7 @@ class XUIClient:
             raise XUIError(str(data.get("msg") or data))
         return data if isinstance(data, dict) else {"obj": data}
 
-    def login_sync(self) -> dict[str, Any]:
+    def _refresh_csrf_sync(self) -> str:
         csrf_resp = self.session.get(self._url("/csrf-token"), timeout=10)
         try:
             csrf_data = csrf_resp.json()
@@ -68,6 +68,10 @@ class XUIClient:
         if not token:
             raise XUIError(f"获取 3x-ui CSRF Token 失败：HTTP {csrf_resp.status_code}")
         self._csrf = str(token)
+        return self._csrf
+
+    def login_sync(self) -> dict[str, Any]:
+        self._refresh_csrf_sync()
 
         response = self.session.post(
             self._url("/login"),
@@ -83,10 +87,7 @@ class XUIClient:
         data = self._json(response)
 
         try:
-            csrf_resp = self.session.get(self._url("/csrf-token"), timeout=10)
-            csrf_data = self._json(csrf_resp)
-            if "obj" in csrf_data and csrf_data["obj"]:
-                self._csrf = str(csrf_data["obj"])
+            self._refresh_csrf_sync()
         except Exception as csrf_exc:
             logger.warning("Post-login /csrf-token refresh failed (%s): %s", self.ip, sanitize_text(str(csrf_exc)))
 
@@ -96,7 +97,15 @@ class XUIClient:
         return await asyncio.to_thread(self.login_sync)
 
     def request_json_sync(self, method: str, path: str, **kwargs) -> dict[str, Any]:
-        return self._json(self._request(method, path, **kwargs))
+        resp = self._request(method, path, **kwargs)
+        # v3.12+/v3.13.0 rotates CSRF token strictly after session changes; auto-refresh once on 403 CSRF
+        if resp.status_code == 403 and method.upper() not in {"GET", "HEAD", "OPTIONS"} and "csrf" in (resp.text or "").lower():
+            try:
+                self._refresh_csrf_sync()
+                resp = self._request(method, path, **kwargs)
+            except Exception as exc:
+                logger.warning("Retry after CSRF refresh failed (%s): %s", self.ip, sanitize_text(str(exc)))
+        return self._json(resp)
 
     async def request_json(self, method: str, path: str, **kwargs) -> dict[str, Any]:
         return await asyncio.to_thread(self.request_json_sync, method, path, **kwargs)
