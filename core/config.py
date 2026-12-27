@@ -76,8 +76,9 @@ def load_settings() -> Settings:
         or ""
     ).strip()
 
-    xui_target_version = (os.getenv("XUI_TARGET_VERSION") or "v3.5.0").strip()
-    xui_xray_version = (os.getenv("XUI_XRAY_VERSION") or "26.6.27").strip()
+    xui_target_version = (os.getenv("XUI_TARGET_VERSION") or "v3.13.0").strip()
+    # 留空表示直接使用 3x-ui 配套自带的 Xray 内核，严禁升级后强制降级
+    xui_xray_version = (os.getenv("XUI_XRAY_VERSION") or "").strip()
     xui_default_username = (os.getenv("XUI_DEFAULT_USERNAME") or "admin").strip()
     xui_default_password = (os.getenv("XUI_DEFAULT_PASSWORD") or "").strip()
 
@@ -85,7 +86,8 @@ def load_settings() -> Settings:
     xui_default_port = int(raw_port) if raw_port.isdigit() else 54321
 
     raw_base_path = (os.getenv("XUI_DEFAULT_BASE_PATH") or "/").strip()
-    xui_default_base_path = raw_base_path if raw_base_path.startswith("/") else f"/{raw_base_path}"
+    cleaned_bp = "/" + raw_base_path.strip("/")
+    xui_default_base_path = "/" if cleaned_bp == "/" else f"{cleaned_bp}/"
 
     if xui_default_password.lower() in {"", "admin", "123456"}:
         logger.warning(
